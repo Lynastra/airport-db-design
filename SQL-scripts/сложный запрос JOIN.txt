@@ -1,0 +1,22 @@
+EXPLAIN ANALYZE
+WITH flight_stats AS (
+  SELECT 
+    f.flight_id,
+    f.flight_no,
+    f.scheduled_departure,
+    dep.airport_name AS departure_airport,
+    arr.airport_name AS arrival_airport,
+    COUNT(tf.ticket_no) AS tickets_sold,
+    SUM(tf.amount) AS total_revenue
+  FROM flights f
+  JOIN airports dep ON f.departure_airport = dep.airport_code
+  JOIN airports arr ON f.arrival_airport = arr.airport_code
+  JOIN ticket_flights tf ON f.flight_id = tf.flight_id
+  WHERE f.scheduled_departure BETWEEN '2016-10-01' AND '2016-10-30'
+    AND f.status = 'Scheduled'
+  GROUP BY f.flight_id, f.flight_no, f.scheduled_departure, dep.airport_name, arr.airport_name
+)
+SELECT * FROM flight_stats
+ORDER BY total_revenue DESC
+LIMIT 100;
+

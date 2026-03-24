@@ -1,0 +1,169 @@
+--Триггеры BEFORE для проверки бизнес-правил
+--BEFORE INSERT - проверка даты бронирования
+
+CREATE OR REPLACE FUNCTION check_booking_date() 
+RETURNS TRIGGER AS $$
+BEGIN
+    -- Бронирование должно быть в октябре 2016 года
+    IF NEW.book_date NOT BETWEEN '2016-10-01' AND '2016-10-31' THEN
+        RAISE EXCEPTION 'Бронирование возможно только в период с 01.10.2016 по 31.10.2016';
+    END IF;
+    RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE TRIGGER before_booking_insert
+BEFORE INSERT ON bookings
+FOR EACH ROW EXECUTE FUNCTION check_booking_date();
+
+--BEFORE UPDATE - проверка статуса рейса
+CREATE OR REPLACE FUNCTION check_flight_status() 
+RETURNS TRIGGER AS $$
+BEGIN
+    -- Нельзя изменить статус на "Отменен" менее чем за 24 часа до вылета
+    IF NEW.status = 'Cancelled' AND 
+       OLD.status != 'Cancelled' AND
+       NEW.scheduled_departure < CURRENT_TIMESTAMP + INTERVAL '24 hours' THEN
+        RAISE EXCEPTION 'Отмена рейса возможна не менее чем за 24 часа до вылета';
+    END IF;
+    RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE TRIGGER before_flight_update
+BEFORE UPDATE ON flights
+FOR EACH ROW EXECUTE FUNCTION check_flight_status();
+
+--Триггеры AFTER для каскадных операций
+--AFTER DELETE - архивирование отмененных рейсов
+CREATE TABLE flights_archive AS SELECT * FROM flights WITH NO DATA;
+
+CREATE OR REPLACE FUNCTION archive_cancelled_flights() 
+RETURNS TRIGGER AS $$
+BEGIN
+    IF OLD.status = 'Cancelled' THEN
+        INSERT INTO flights_archive VALUES (OLD.*);
+    END IF;
+    RETURN NULL;
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE TRIGGER after_flight_delete
+AFTER DELETE ON flights
+FOR EACH ROW EXECUTE FUNCTION archive_cancelled_flights();
+
+--Обновляемое представление с триггером INSTEAD OF
+--Создание представление "Рейсы с информацией о самолетах"
+CREATE OR REPLACE VIEW flights_with_aircraft_info AS
+SELECT 
+    f.flight_id,
+    f.flight_no,
+    f.scheduled_departure,
+    f.scheduled_arrival,
+    f.departure_airport,
+    f.arrival_airport,
+    f.status,
+    f.aircraft_code,
+    a.model,
+    a.range
+FROM flights f
+JOIN aircrafts a ON f.aircraft_code = a.aircraft_code;
+
+--Триггер INSTEAD OF UPDATE для представления
+CREATE OR REPLACE FUNCTION update_flight_with_aircraft() 
+RETURNS TRIGGER AS $$
+BEGIN
+    -- Обновляем данные в таблице flights
+    UPDATE flights SET
+        flight_no = NEW.flight_no,
+        scheduled_departure = NEW.scheduled_departure,
+        scheduled_arrival = NEW.scheduled_arrival,
+        departure_airport = NEW.departure_airport,
+        arrival_airport = NEW.arrival_airport,
+        status = NEW.status,
+        aircraft_code = NEW.aircraft_code
+    WHERE flight_id = OLD.flight_id;
+    
+    -- Проверяем, что самолет существует
+    IF NOT EXISTS (SELECT 1 FROM aircrafts WHERE aircraft_code = NEW.aircraft_code) THEN
+        RAISE EXCEPTION 'Самолет с кодом % не существует', NEW.aircraft_code;
+    END IF;
+    
+    RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE TRIGGER instead_of_flight_update
+INSTEAD OF UPDATE ON flights_with_aircraft_info
+FOR EACH ROW EXECUTE FUNCTION update_flight_with_aircraft();
+
+--Триггер уровня оператора (STATEMENT)
+--AFTER INSERT - логирование новых бронирований
+CREATE TABLE booking_log (
+    log_id SERIAL PRIMARY KEY,
+    operation_date TIMESTAMP DEFAULT NOW(),
+    book_ref CHAR(6),
+    total_amount NUMERIC(10,2),
+    operation_type VARCHAR(10)
+);
+
+CREATE OR REPLACE FUNCTION log_new_bookings() 
+RETURNS TRIGGER AS $$
+BEGIN
+    INSERT INTO booking_log (book_ref, total_amount, operation_type)
+    SELECT book_ref, total_amount, 'INSERT'
+    FROM bookings
+    WHERE book_ref IN (
+        SELECT book_ref FROM new_bookings
+    );
+    RETURN NULL;
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE TRIGGER after_bookings_insert
+AFTER INSERT ON bookings
+REFERENCING NEW TABLE AS new_bookings
+FOR EACH STATEMENT EXECUTE FUNCTION log_new_bookings();
+
+--Проверка работы триггеров
+
+-- Проверка BEFORE INSERT (должна вызвать ошибку)
+INSERT INTO bookings (book_ref, book_date, total_amount)
+VALUES ('AAAAAA', '2015-01-01', 10000);
+
+--Ошибку и выдало:
+--ERROR:  Бронирование возможно только в период с 01.10.2016 по 31.10.2016
+--CONTEXT:  функция PL/pgSQL check_booking_date(), строка 5, оператор RAISE 
+
+--ОШИБКА:  Бронирование возможно только в период с 01.10.2016 по 31.10.2016
+--SQL state: P0001
+
+-- Проверка INSTEAD OF UPDATE
+UPDATE flights_with_aircraft_info 
+SET status = 'Delayed', aircraft_code = 'SU9' 
+WHERE flight_id = 1;
+
+--Успешно: UPDATE 1
+
+-- Проверка AFTER DELETE
+DELETE FROM flights WHERE flight_id = 2 AND status = 'Cancelled';
+--Вывело: DELETE 0
+
+--Проверка работы (с тестовыми данными октября 2016)
+
+-- Успешное бронирование (октябрь 2016)
+INSERT INTO bookings (book_ref, book_date, total_amount)
+VALUES ('AAAAAA', '2016-10-15', 10000);
+
+-- Неудачное бронирование (не октябрь 2016) - вызовет ошибку
+INSERT INTO bookings (book_ref, book_date, total_amount)
+VALUES ('BBBBBB', '2016-11-01', 15000);
+
+-- Проверка обновления через представление
+UPDATE flights_with_aircraft_info 
+SET status = 'Delayed', aircraft_code = 'SU9' 
+WHERE flight_id = 1;
+
+-- Проверка архивирования при отмене рейса
+UPDATE flights SET status = 'Cancelled' WHERE flight_id = 2;
+DELETE FROM flights WHERE flight_id = 2;

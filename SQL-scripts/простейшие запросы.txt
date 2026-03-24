@@ -1,0 +1,207 @@
+-- INNER JOIN: Запланированные рейсы с информацией о самолетах и аэропортах
+SELECT 
+    f.flight_id,
+    f.flight_no,
+    a.model AS aircraft_model,
+    dep.airport_name AS departure_airport,
+    arr.airport_name AS arrival_airport
+FROM 
+    flights f
+INNER JOIN 
+    aircrafts a ON f.aircraft_code = a.aircraft_code
+INNER JOIN 
+    airports dep ON f.departure_airport = dep.airport_code
+INNER JOIN 
+    airports arr ON f.arrival_airport = arr.airport_code
+WHERE 
+    f.status = 'Scheduled';
+
+-- LEFT JOIN: Самолеты и их рейсы (включая самолеты без рейсов)
+SELECT 
+    a.aircraft_code,
+    a.model,
+    COUNT(f.flight_id) AS total_flights
+FROM 
+    aircrafts a
+LEFT JOIN 
+    flights f ON a.aircraft_code = f.aircraft_code
+GROUP BY 
+    a.aircraft_code, a.model
+ORDER BY 
+    total_flights DESC;
+
+-- FULL JOIN: Бронирования и билеты (включая неиспользованные брони)
+SELECT 
+    b.book_ref,
+    t.ticket_no,
+    t.passenger_name
+FROM 
+    bookings b
+FULL JOIN 
+    tickets t ON b.book_ref = t.book_ref;
+
+-- Все возможные комбинации классов обслуживания и аэропортов вылета
+SELECT 
+    DISTINCT f.fare_conditions,
+    a.airport_name
+FROM 
+    ticket_flights f
+CROSS JOIN 
+    airports a
+WHERE 
+    a.airport_code IN ('SVO', 'LED', 'DME')
+LIMIT 15;
+
+-- Все возможные комбинации мест и рейсов для самолёта, который точно есть в базе
+SELECT 
+    f.flight_id,
+    f.flight_no,
+    s.seat_no,
+    s.fare_conditions
+FROM 
+    (SELECT flight_id, flight_no FROM flights WHERE aircraft_code = 'SU9' LIMIT 5) f
+CROSS JOIN 
+    (SELECT seat_no, fare_conditions FROM seats WHERE aircraft_code = 'SU9' LIMIT 10) s;
+
+-- CROSS JOIN LATERAL: 3 самых дорогих билета для каждого рейса
+SELECT 
+    f.flight_id,
+    f.flight_no,
+    top_tickets.ticket_no,
+    top_tickets.amount
+FROM 
+    flights f
+CROSS JOIN LATERAL (
+    SELECT 
+        tf.ticket_no,
+        tf.amount
+    FROM 
+        ticket_flights tf
+    WHERE 
+        tf.flight_id = f.flight_id
+    ORDER BY 
+        tf.amount DESC
+    LIMIT 3
+) AS top_tickets;
+
+-- SELF JOIN: Зеркальные рейсы
+SELECT 
+    f1.flight_id AS flight1_id,
+    f2.flight_id AS flight2_id,
+    f1.departure_airport,
+    f1.arrival_airport,
+    f1.scheduled_departure::date AS date
+FROM 
+    flights f1
+JOIN 
+    flights f2 
+    ON f1.departure_airport = f2.arrival_airport
+    AND f1.arrival_airport = f2.departure_airport
+    AND f1.scheduled_departure::date = f2.scheduled_departure::date
+    AND f1.flight_id < f2.flight_id;
+
+-- UNION: Все аэропорты (вылета и прилёта)
+SELECT departure_airport AS airport_code
+FROM flights
+UNION
+SELECT arrival_airport
+FROM flights
+ORDER BY airport_code;
+
+-- UNION ALL: Количество вылетов и прилётов по аэропортам
+SELECT 
+    airport_code,
+    COUNT(*) AS operation_count
+FROM (
+    SELECT departure_airport AS airport_code FROM flights
+    UNION ALL
+    SELECT arrival_airport FROM flights
+) AS combined
+GROUP BY airport_code
+ORDER BY operation_count DESC;
+
+-- EXCEPT: Аэропорты только для прилёта
+SELECT arrival_airport AS airport_code
+FROM flights
+EXCEPT
+SELECT departure_airport
+FROM flights;
+
+-- INTERSECT: Аэропорты для вылета и прилёта
+SELECT departure_airport AS airport_code
+FROM flights
+INTERSECT
+SELECT arrival_airport
+FROM flights
+ORDER BY airport_code;
+
+-- EXISTS: Самолёты, использованные в рейсах
+SELECT a.aircraft_code, a.model
+FROM aircrafts a
+WHERE EXISTS (
+    SELECT 1 
+    FROM flights f
+    WHERE f.aircraft_code = a.aircraft_code
+);
+
+-- IN: Рейсы из московских аэропортов
+SELECT flight_id, flight_no, departure_airport
+FROM flights
+WHERE departure_airport IN ('SVO', 'VKO', 'DME')
+ORDER BY scheduled_departure;
+
+-- BETWEEN: Рейсы за сентябрь 2016
+SELECT flight_id, flight_no, scheduled_departure
+FROM flights
+WHERE scheduled_departure BETWEEN '2016-09-01' AND '2016-09-30'
+LIMIT 10;
+
+-- SIMILAR TO: Рейсы с номерами на SU или PG
+SELECT flight_id, flight_no
+FROM flights
+WHERE flight_no SIMILAR TO '(SU|PG)[0-9]{3,4}'
+LIMIT 10;
+
+-- LIKE/ILIKE: Поиск пассажиров
+SELECT passenger_name
+FROM tickets
+WHERE passenger_name LIKE 'ADELINA %';
+
+SELECT passenger_name
+FROM tickets
+WHERE passenger_name ILIKE '% A%';
+
+-- CASE: Классификация рейсов по продолжительности
+SELECT flight_no, 
+       scheduled_departure,
+       scheduled_arrival,
+       scheduled_arrival - scheduled_departure AS duration,
+       CASE 
+           WHEN (scheduled_arrival - scheduled_departure) < INTERVAL '2 hours' THEN 'Короткий'
+           WHEN (scheduled_arrival - scheduled_departure) < INTERVAL '5 hours' THEN 'Средний'
+           ELSE 'Длинный'
+       END AS flight_type
+FROM flights;
+
+-- COALESCE/NULLIF: Обработка NULL
+SELECT flight_no, 
+       COALESCE(actual_departure, scheduled_departure) AS departure_time
+FROM flights
+WHERE status IN ('Departed', 'Arrived');
+
+-- Агрегатные функции и GROUP BY
+SELECT 
+    departure_airport,
+    COUNT(*) AS flights_count
+FROM flights
+GROUP BY departure_airport
+ORDER BY flights_count DESC;
+
+-- HAVING: Аэропорты с >100 рейсов
+SELECT 
+    departure_airport,
+    COUNT(*) AS flights_count
+FROM flights
+GROUP BY departure_airport
+HAVING COUNT(*) > 100
+ORDER BY flights_count DESC;

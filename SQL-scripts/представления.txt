@@ -1,0 +1,183 @@
+--Представление "Статистика по рейсам"
+CREATE OR REPLACE VIEW flight_statistics AS
+WITH flight_stats AS (
+  SELECT 
+    f.flight_id,
+    f.flight_no,
+    f.scheduled_departure,
+    f.status,
+    dep.airport_name AS departure_airport,
+    dep.city AS departure_city,
+    arr.airport_name AS arrival_airport,
+    arr.city AS arrival_city,
+    COUNT(tf.ticket_no) AS tickets_sold,
+    SUM(tf.amount) AS total_revenue,
+    a.model AS aircraft_model,
+    a.range AS aircraft_range
+  FROM flights f
+  JOIN airports dep ON f.departure_airport = dep.airport_code
+  JOIN airports arr ON f.arrival_airport = arr.airport_code
+  JOIN ticket_flights tf ON f.flight_id = tf.flight_id
+  JOIN aircrafts a ON f.aircraft_code = a.aircraft_code
+  GROUP BY f.flight_id, f.flight_no, f.scheduled_departure, f.status,
+           dep.airport_name, dep.city, arr.airport_name, arr.city,
+           a.model, a.range
+)
+SELECT 
+  flight_id,
+  flight_no,
+  scheduled_departure,
+  status,
+  departure_airport,
+  departure_city,
+  arrival_airport,
+  arrival_city,
+  tickets_sold,
+  total_revenue,
+  aircraft_model,
+  aircraft_range,
+  ROUND(total_revenue / NULLIF(tickets_sold, 0), 2) AS avg_ticket_price
+FROM flight_stats
+ORDER BY total_revenue DESC;
+
+--Представление "Доходность маршрутов" (WITH CHECK OPTION)
+CREATE OR REPLACE VIEW profitable_routes AS
+SELECT 
+  f.departure_airport,
+  dep.airport_name AS departure_name,
+  dep.city AS departure_city,
+  f.arrival_airport,
+  arr.airport_name AS arrival_name,
+  arr.city AS arrival_city,
+  COUNT(DISTINCT f.flight_id) AS flights_count,
+  SUM(tf.amount) AS total_revenue,
+  AVG(tf.amount) AS avg_revenue_per_flight
+FROM flights f
+JOIN airports dep ON f.departure_airport = dep.airport_code
+JOIN airports arr ON f.arrival_airport = arr.airport_code
+JOIN ticket_flights tf ON f.flight_id = tf.flight_id
+WHERE f.status NOT IN ('Cancelled')
+GROUP BY f.departure_airport, dep.airport_name, dep.city,
+         f.arrival_airport, arr.airport_name, arr.city
+HAVING SUM(tf.amount) > 100000
+WITH CASCADED CHECK OPTION;
+
+--Представление "Доходность маршрутов" (без CHECK OPTION)
+CREATE OR REPLACE VIEW profitable_routes AS
+SELECT 
+  f.departure_airport,
+  dep.airport_name AS departure_name,
+  dep.city AS departure_city,
+  f.arrival_airport,
+  arr.airport_name AS arrival_name,
+  arr.city AS arrival_city,
+  COUNT(DISTINCT f.flight_id) AS flights_count,
+  SUM(tf.amount) AS total_revenue,
+  AVG(tf.amount) AS avg_revenue_per_flight
+FROM flights f
+JOIN airports dep ON f.departure_airport = dep.airport_code
+JOIN airports arr ON f.arrival_airport = arr.airport_code
+JOIN ticket_flights tf ON f.flight_id = tf.flight_id
+WHERE f.status NOT IN ('Cancelled')
+GROUP BY f.departure_airport, dep.airport_name, dep.city,
+         f.arrival_airport, arr.airport_name, arr.city
+HAVING SUM(tf.amount) > 100000;
+
+--Представление "Занятость мест в самолетах"
+CREATE OR REPLACE VIEW aircraft_seat_occupancy AS
+SELECT 
+  f.aircraft_code,
+  a.model,
+  f.flight_id,
+  f.flight_no,
+  f.scheduled_departure,
+  COUNT(bp.seat_no) AS occupied_seats,
+  (SELECT COUNT(*) FROM seats s WHERE s.aircraft_code = f.aircraft_code) AS total_seats,
+  ROUND(COUNT(bp.seat_no) * 100.0 / NULLIF((SELECT COUNT(*) FROM seats s WHERE s.aircraft_code = f.aircraft_code), 0), 2) AS occupancy_percentage
+FROM flights f
+JOIN aircrafts a ON f.aircraft_code = a.aircraft_code
+LEFT JOIN boarding_passes bp ON f.flight_id = bp.flight_id
+WHERE f.status IN ('Departed', 'Arrived')
+GROUP BY f.aircraft_code, a.model, f.flight_id, f.flight_no, f.scheduled_departure;
+
+--простое обновляемое представление только для таблицы bookings:
+
+CREATE OR REPLACE VIEW recent_bookings AS
+SELECT * FROM bookings
+WHERE book_date BETWEEN '2016-10-01' AND '2016-10-31'
+WITH CHECK OPTION;
+
+--представление для демонстрации LOCAL/CASCADED:
+
+-- Представление с LOCAL CHECK OPTION (проверяет только свои условия)
+CREATE OR REPLACE VIEW expensive_bookings_local AS
+SELECT * FROM recent_bookings
+WHERE total_amount > 100000
+WITH LOCAL CHECK OPTION;
+
+-- Представление с CASCADED CHECK OPTION (проверяет все условия в цепочке)
+CREATE OR REPLACE VIEW expensive_bookings_cascaded AS
+SELECT * FROM recent_bookings
+WHERE total_amount > 100000
+WITH CASCADED CHECK OPTION;
+
+--Примеры для тестирования:
+
+-- Эта вставка пройдет только в expensive_bookings_local (не проверяет условие '2016-10-01' - '2016-10-31')
+INSERT INTO expensive_bookings_local(book_ref, book_date, total_amount)
+VALUES ('ABCDEF', '2016-11-01', 150000);
+
+-- Эта вставка не пройдет ни в одно из представлений (нарушает условие даты)
+INSERT INTO expensive_bookings_cascaded(book_ref, book_date, total_amount)
+VALUES ('GHIJKL', '2016-11-01', 150000);
+
+-- Эта вставка пройдет в оба представления
+INSERT INTO expensive_bookings_cascaded(book_ref, book_date, total_amount)
+VALUES ('MNOPQR', '2016-10-15', 150000);
+
+--всё в одной таблице:
+
+CREATE OR REPLACE VIEW recent_tickets AS
+SELECT * FROM tickets
+WHERE book_ref IN (
+  SELECT book_ref FROM bookings 
+  WHERE book_date BETWEEN '2016-10-01' AND '2016-10-31'
+)
+WITH CHECK OPTION;
+
+-- LOCAL вариант
+CREATE OR REPLACE VIEW vip_passengers_local AS
+SELECT * FROM recent_tickets
+WHERE passenger_name LIKE '%VIP%'
+WITH LOCAL CHECK OPTION;
+
+-- CASCADED вариант
+CREATE OR REPLACE VIEW vip_passengers_cascaded AS
+SELECT * FROM recent_tickets
+WHERE passenger_name LIKE '%VIP%'
+WITH CASCADED CHECK OPTION;
+
+--Разница между LOCAL и CASCADED:
+--LOCAL проверяет только условия текущего представления
+--CASCADED проверяет всю цепочку представлений
+
+--Материализованное представление "Статистика по классам обслуживания"
+
+CREATE MATERIALIZED VIEW fare_conditions_stats AS
+SELECT 
+  tf.fare_conditions,
+  COUNT(tf.ticket_no) AS tickets_sold,
+  SUM(tf.amount) AS total_revenue,
+  AVG(tf.amount) AS avg_price,
+  MIN(tf.amount) AS min_price,
+  MAX(tf.amount) AS max_price,
+  COUNT(DISTINCT f.flight_id) AS flights_count,
+  COUNT(DISTINCT f.aircraft_code) AS aircraft_types_count
+FROM ticket_flights tf
+JOIN flights f ON tf.flight_id = f.flight_id
+WHERE f.status NOT IN ('Cancelled')
+GROUP BY tf.fare_conditions;
+
+-- Создание индекса для материализованного представления
+CREATE INDEX idx_fare_conditions ON fare_conditions_stats(fare_conditions);
+REFRESH MATERIALIZED VIEW fare_conditions_stats;
